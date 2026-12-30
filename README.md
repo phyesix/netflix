@@ -1,8 +1,9 @@
 # Netflix Türkiye Top 10 → Sonarr / Radarr
 
 Netflix'in resmi haftalık **Top 10** verisini (Tudum) takip eder, Türkiye listesindeki
-**dizileri Sonarr'a**, **filmleri Radarr'a** otomatik ekler. Dahili cron ile sürekli çalışır
-(varsayılan 6 saatte bir) ve daha önce eklenenleri tekrar denemez.
+**dizileri Sonarr'a**, **filmleri Radarr'a** ekler. Eklemeden önce **Telegram'dan sorar**;
+sadece onayladıklarınız eklenir. Dahili cron ile sürekli çalışır (varsayılan 6 saatte bir)
+ve daha önce yanıtlananları tekrar sormaz.
 
 ## Nasıl çalışır?
 
@@ -14,9 +15,30 @@ Netflix'in resmi haftalık **Top 10** verisini (Tudum) takip eder, Türkiye list
 3. Her başlık Sonarr'ın `series/lookup` / Radarr'ın `movie/lookup` API'siyle aranır.
    Birebir başlık (orijinal / alternatif başlıklar dahil) eşleşmesi tercih edilir, birden fazla
    varsa en yeni yıl seçilir.
-4. Kütüphanede yoksa belirlediğiniz kalite profili, root folder ve etiketle eklenir;
-   isterseniz hemen aramayı başlatır.
-5. Sonuç `state.json` içine yazılır; eklenen/var olan içerikler sonraki çalışmalarda atlanır.
+4. Kütüphanede yoksa Telegram'dan sorulur. Onaylarsanız belirlediğiniz kalite profili,
+   root folder ve etiketle eklenir; isterseniz hemen aramayı başlatır.
+5. Sonuç `state.json` içine yazılır; eklenen, var olan ve reddedilen içerikler atlanır.
+
+## Telegram onayı
+
+1. Telegram'da **@BotFather** → `/newbot` ile bu işe özel bir bot açın, token'ı
+   `TELEGRAM_BOT_TOKEN`'a yazın (bot başka bir uygulamayla paylaşılmamalı).
+2. `TELEGRAM_CHAT_ID` boşken konteyneri başlatın ve bota herhangi bir mesaj atın; bot chat
+   id'nizi yazar. `.env`'ye ekleyip `docker compose up -d` ile yeniden başlatın.
+3. Her yeni içerik için afiş ve özetle birlikte bir soru gelir. **✅ OK, indir** / **❌ Hayır**
+   butonlarına basın ya da mesajı `ok` / `hayır` diye yanıtlayın. Tek soru bekliyorsa
+   yanıtlamadan `ok` yazmanız da yeterli.
+
+Yanıtlar sürekli modda (cron veya `INTERVAL_HOURS`) anında işlenir; tek seferlik çalıştırmada
+bir sonraki çalışmada alınır. Sadece `TELEGRAM_CHAT_ID`'deki sohbet dinlenir (grup chat id'si
+verirseniz gruptaki herkes onaylayabilir).
+
+Telegram ayarları eksikse hiçbir şey eklenmez. Eski, sormadan ekleyen davranış için
+`REQUIRE_APPROVAL=false`.
+
+> Onay yalnızca **yeni eklenecek** içerikleri kapsar. Daha önce eklenmiş diziler
+> Sonarr'da izlenmeye devam eder ve yeni bölümleri inmeye devam eder; durdurmak için
+> Sonarr'da `netflix-top10-tr` etiketli dizilerin monitor'ünü kapatın.
 
 ## Kurulum (homelab – hazır Docker imajı)
 
@@ -93,7 +115,9 @@ Tüm ayarlar ortam değişkeniyle verilir, açıklamalar için `.env.example` do
 | `SONARR_MONITOR` | `all` | Yeni dizide hangi sezonlar izlensin (`latestSeason` sadece son sezon) |
 | `*_SEARCH` | `true` | Eklerken indirme aramasını başlat |
 | `*_TAGS` | – | Eklenen içeriklere etiket (yoksa oluşturulur) — sonradan filtrelemek/temizlemek için faydalı |
-| `DRY_RUN` | `false` | Sadece logla, ekleme yapma |
+| `DRY_RUN` | `false` | Sadece logla, ekleme yapma ve soru gönderme |
+| `REQUIRE_APPROVAL` | `true` | Eklemeden önce Telegram'dan sor |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | – | Onay sorularının gönderileceği bot ve sohbet |
 
 Sonarr veya Radarr'dan sadece biri tanımlıysa diğer türdeki içerikler atlanır.
 

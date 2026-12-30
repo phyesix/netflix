@@ -3,13 +3,16 @@
 
 Reads Netflix's official weekly Top 10 data (Tudum), filters it to one
 country (Turkey by default), and adds the TV shows to Sonarr and the films to
-Radarr. Only the Python standard library is used.
+Radarr. By default every new title is first asked on Telegram and only added
+after approval. Only the Python standard library is used.
 """
 
 from __future__ import annotations
 
 import csv
 import gzip
+import hashlib
+import html
 import http.client
 import io
 import json
@@ -85,6 +88,10 @@ class Config:
     run_on_start: bool
     sonarr: ArrConfig | None
     radarr: ArrConfig | None
+    require_approval: bool = True
+    telegram_token: str | None = None
+    telegram_chat_id: str | None = None
+    telegram_api_url: str = "https://api.telegram.org"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -124,6 +131,9 @@ class Config:
             run_on_start=env_bool("RUN_ON_START", True),
             sonarr=sonarr,
             radarr=radarr,
+            require_approval=env_bool("REQUIRE_APPROVAL", True),
+            telegram_token=env("TELEGRAM_BOT_TOKEN"),
+            telegram_chat_id=env("TELEGRAM_CHAT_ID"),
         )
 
 
@@ -270,6 +280,13 @@ class ArrClient:
         raw = http_request(url, method, {"X-Api-Key": self.cfg.api_key}, body)
         return json.loads(raw) if raw else None
 
+    def lookup(self, title: str) -> dict | None:
+        return best_match(title, self.api(self.lookup_path, term=title))
+
+    def lookup_id(self, external_id: int) -> dict | None:
+        results = self.api(self.lookup_path, term=f"{self.id_prefix}:{external_id}")
+        return next((r for r in results or [] if r.get(self.id_field) == external_id), None)
+
     def resolve_quality_profile(self) -> int:
         profiles = self.api("qualityprofile")
         return self._pick(profiles, self.cfg.quality_profile, "quality profile")
@@ -326,9 +343,11 @@ def best_match(title: str, results: list[dict]) -> dict | None:
 
 
 class Sonarr(ArrClient):
-    def add(self, entry: Top10Entry, dry_run: bool) -> str:
-        results = self.api("series/lookup", term=entry.title)
-        match = best_match(entry.title, results)
+    lookup_path = "series/lookup"
+    id_field, id_prefix = "tvdbId", "tvdb"
+
+    def add(self, entry: Top10Entry, dry_run: bool, match: dict | None = None) -> str:
+        match = match or self.lookup(entry.title)
         if not match:
             return "not_found"
         label = f"{match['title']} ({match.get('year')}) [tvdb:{match.get('tvdbId')}]"
@@ -373,9 +392,11 @@ class Sonarr(ArrClient):
 
 
 class Radarr(ArrClient):
-    def add(self, entry: Top10Entry, dry_run: bool) -> str:
-        results = self.api("movie/lookup", term=entry.title)
-        match = best_match(entry.title, results)
+    lookup_path = "movie/lookup"
+    id_field, id_prefix = "tmdbId", "tmdb"
+
+    def add(self, entry: Top10Entry, dry_run: bool, match: dict | None = None) -> str:
+        match = match or self.lookup(entry.title)
         if not match:
             return "not_found"
         label = f"{match['title']} ({match.get('year')}) [tmdb:{match.get('tmdbId')}]"
@@ -429,20 +450,225 @@ def save_state(path: str, state: dict) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Main
+# Telegram approval
 # --------------------------------------------------------------------------- #
-def run_once(cfg: Config) -> dict[str, int]:
-    entries = fetch_top10(cfg)
+YES_WORDS = {"ok", "okey", "okay", "evet", "tamam", "indir", "e", "👍"}
+NO_WORDS = {"hayir", "no", "yok", "indirme", "gec", "h", "👎"}
+OFFSET_KEY = "_telegram_offset"
+POLL_SECONDS = 50
+
+
+class Telegram:
+    def __init__(self, cfg: Config):
+        self.base = f"{cfg.telegram_api_url}/bot{cfg.telegram_token}"
+        self.chat_id = cfg.telegram_chat_id
+
+    def call(self, method: str, http_timeout: int = 60, **params):
+        for attempt in (1, 2):
+            try:
+                raw = http_request(f"{self.base}/{method}", "POST", body=params,
+                                   timeout=http_timeout)
+                return json.loads(raw)["result"]
+            except urllib.error.HTTPError as e:
+                if e.code != 429 or attempt == 2:
+                    raise
+                time.sleep(json.loads(e.read()).get("parameters", {}).get("retry_after", 5))
+
+    def updates(self, offset: int, wait: int) -> list[dict]:
+        return self.call("getUpdates", http_timeout=wait + 15, offset=offset, timeout=wait,
+                         allowed_updates=["message", "callback_query"])
+
+    def send(self, text: str, chat_id: str | None = None, **params):
+        return self.call("sendMessage", chat_id=chat_id or self.chat_id, text=text,
+                         parse_mode="HTML", **params)
+
+
+def make_clients(cfg: Config) -> dict[str, ArrClient]:
     clients: dict[str, ArrClient] = {}
     if cfg.sonarr:
         clients["tv"] = Sonarr("Sonarr", cfg.sonarr)
     if cfg.radarr:
         clients["movie"] = Radarr("Radarr", cfg.radarr)
+    return clients
+
+
+def question_text(entry: Top10Entry, match: dict, country: str) -> str:
+    kind = "Dizi" if entry.kind == "tv" else "Film"
+    lines = [f"🍿 <b>{html.escape(match['title'])}</b> ({match.get('year') or '?'})",
+             f"{kind} · Netflix {country} Top 10'da #{entry.rank}"]
+    if entry.season_title:
+        lines.append(html.escape(entry.season_title))
+    overview = (match.get("overview") or "").strip()
+    if overview:
+        if len(overview) > 400:
+            overview = overview[:400].rstrip() + "…"
+        lines += ["", html.escape(overview)]
+    lines += ["", "Bu popüler, indireyim mi?"]
+    return "\n".join(lines)
+
+
+def ask(telegram: Telegram, key: str, entry: Top10Entry, client: ArrClient,
+        match: dict, country: str) -> dict:
+    """Send the question and return the pending state record."""
+    token = hashlib.sha1(key.encode()).hexdigest()[:16]
+    buttons = [[{"text": "✅ OK, indir", "callback_data": f"y:{token}"},
+                {"text": "❌ Hayır", "callback_data": f"n:{token}"}]]
+    params = {"reply_markup": {"inline_keyboard": buttons}}
+    poster = match.get("remotePoster")
+    if poster:
+        params["link_preview_options"] = {"url": poster, "show_above_text": True}
+    message = telegram.send(question_text(entry, match, country), **params)
+    return {"status": "pending", "title": entry.title, "week": entry.week,
+            "kind": entry.kind, "rank": entry.rank, "token": token,
+            "external_id": match.get(client.id_field), "message_id": message["message_id"],
+            "updated": now_iso()}
+
+
+def add_approved(cfg: Config, record: dict, client: ArrClient | None = None) -> str:
+    """Add an approved title; on failure it stays `approved` and is retried."""
+    record["status"] = "approved"
+    record["updated"] = now_iso()
+    try:
+        if client is None:
+            client = make_clients(cfg).get(record["kind"])
+            if client is None:
+                return "error"
+            client.prepare()
+        external_id = record.get("external_id")
+        match = client.lookup_id(external_id) if external_id else client.lookup(record["title"])
+        if not match:
+            log.warning("  %s: onaylanan içerik bulunamadı: %s", client.name, record["title"])
+            return "error"
+        entry = Top10Entry(record["week"], record["kind"], record["rank"], record["title"], "")
+        status = client.add(entry, False, match)
+    except urllib.error.HTTPError as e:
+        log.error("  Ekleme hatası (%s): %s", e.code, e.read().decode(errors="replace")[:300])
+        return "error"
+    except (urllib.error.URLError, TimeoutError, RuntimeError) as e:
+        log.error("  Ekleme hatası: %s", e)
+        return "error"
+    record["status"] = status
+    return status
+
+
+RESULT_TEXT = {
+    "added": "✅ Eklendi, indirilecek",
+    "exists": "ℹ️ Zaten kütüphanede",
+    "rejected": "❌ İndirilmeyecek",
+    "error": "⚠️ Onaylandı ama şu an eklenemedi, sonra tekrar denenecek",
+}
+
+
+def decide(cfg: Config, telegram: Telegram, record: dict, approved: bool) -> str:
+    if approved:
+        result = add_approved(cfg, record)
+    else:
+        record.update(status="rejected", updated=now_iso())
+        result = "rejected"
+    text = f"{RESULT_TEXT[result]}: <b>{html.escape(record['title'])}</b>"
+    try:
+        telegram.call("editMessageReplyMarkup", chat_id=telegram.chat_id,
+                      message_id=record["message_id"])
+        telegram.send(text, reply_parameters={"message_id": record["message_id"],
+                                              "allow_sending_without_reply": True})
+    except urllib.error.URLError as e:
+        log.warning("Telegram'a sonuç yazılamadı: %s", e)
+    return result
+
+
+def handle_update(cfg: Config, telegram: Telegram, state: dict, update: dict) -> None:
+    callback = update.get("callback_query")
+    message = (callback or {}).get("message") or update.get("message") or {}
+    chat_id = str((message.get("chat") or {}).get("id", ""))
+    if not chat_id:
+        return
+    if not telegram.chat_id:
+        log.info("Telegram mesajı geldi, TELEGRAM_CHAT_ID=%s", chat_id)
+        telegram.send(f"TELEGRAM_CHAT_ID={chat_id}", chat_id=chat_id)
+        return
+    if chat_id != telegram.chat_id:
+        log.warning("Yetkisiz sohbetten gelen mesaj yok sayıldı (chat id: %s)", chat_id)
+        return
+
+    records = [r for k, r in state.items() if k != OFFSET_KEY]
+    pending = [r for r in records if r.get("status") == "pending"]
+    if callback:
+        action, _, token = (callback.get("data") or "").partition(":")
+        record = next((r for r in pending if r.get("token") == token), None)
+        try:  # stops the button spinner; fails for clicks older than a few minutes
+            telegram.call("answerCallbackQuery", callback_query_id=callback["id"],
+                          text="" if record else "Bu soru zaten yanıtlanmış")
+        except urllib.error.URLError:
+            pass
+        if record and action in ("y", "n"):
+            decide(cfg, telegram, record, action == "y")
+        return
+
+    text = (message.get("text") or "").strip()
+    word = text if text in ("👍", "👎") else normalize(text)
+    if word not in YES_WORDS | NO_WORDS:
+        return
+    replied = (message.get("reply_to_message") or {}).get("message_id")
+    if replied:
+        record = next((r for r in pending if r.get("message_id") == replied), None)
+    else:
+        record = pending[0] if len(pending) == 1 else None
+    if record:
+        decide(cfg, telegram, record, word in YES_WORDS)
+    elif pending:
+        telegram.send(f"{len(pending)} soru bekliyor. Hangisi olduğunu anlayabilmem için "
+                      "butona bas ya da o mesajı yanıtla.")
+
+
+def poll_telegram(cfg: Config, timeout: int) -> None:
+    """Long poll once and apply whatever the user answered."""
+    telegram = Telegram(cfg)
+    state = load_state(cfg.state_file)
+    updates = telegram.updates(state.get(OFFSET_KEY, 0), timeout)
+    for update in updates:
+        state[OFFSET_KEY] = update["update_id"] + 1
+        try:
+            handle_update(cfg, telegram, state, update)
+        except Exception:  # one bad update must not block the queue
+            log.exception("Telegram mesajı işlenemedi")
+        save_state(cfg.state_file, state)
+
+
+def listening(cfg: Config) -> bool:
+    return bool(cfg.require_approval and cfg.telegram_token and not cfg.dry_run)
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def run_once(cfg: Config) -> dict[str, int]:
+    entries = fetch_top10(cfg)
+    clients = make_clients(cfg)
     for client in clients.values():
         client.prepare()
 
     state = load_state(cfg.state_file)
     stats: dict[str, int] = {}
+    telegram = None
+    if cfg.require_approval and cfg.telegram_token and cfg.telegram_chat_id:
+        telegram = Telegram(cfg)
+    elif cfg.require_approval:
+        log.warning("Onay açık ama TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID eksik: hiçbir şey eklenmeyecek")
+
+    # Approved titles whose add failed earlier (may have left the list since).
+    if not cfg.dry_run:
+        for key, record in state.items():
+            if key == OFFSET_KEY or record.get("status") != "approved":
+                continue
+            client = clients.get(record["kind"])
+            if client:
+                status = add_approved(cfg, record, client)
+                stats[status] = stats.get(status, 0) + 1
+
     for entry in entries:
         key = f"{entry.kind}:{normalize(entry.title)}"
         tag = "Dizi" if entry.kind == "tv" else "Film"
@@ -453,11 +679,30 @@ def run_once(cfg: Config) -> dict[str, int]:
             status = "skipped_no_client"
         elif normalize(entry.title) in cfg.exclude:
             status = "excluded"
-        elif state.get(key, {}).get("status") in ("added", "exists"):
+        elif state.get(key, {}).get("status") in ("added", "exists", "rejected"):
             status = "already_handled"
+        elif state.get(key, {}).get("status") in ("pending", "approved"):
+            status = "waiting"
         else:
             try:
-                status = client.add(entry, cfg.dry_run)
+                if not cfg.require_approval:
+                    status = client.add(entry, cfg.dry_run)
+                else:
+                    match = client.lookup(entry.title)
+                    if not match:
+                        status = "not_found"
+                    elif match.get("id"):
+                        status = "exists"
+                    elif cfg.dry_run:
+                        log.info("  [DRY RUN] sorulacak -> %s (%s)", match["title"], match.get("year"))
+                        status = "dry_run"
+                    elif telegram is None:
+                        status = "not_asked"
+                    else:
+                        state[key] = ask(telegram, key, entry, client, match, cfg.country)
+                        save_state(cfg.state_file, state)  # never ask twice
+                        log.info("  Telegram'dan soruldu -> %s", match["title"])
+                        status = "asked"
             except urllib.error.HTTPError as e:
                 detail = e.read().decode(errors="replace")[:300]
                 log.error("  %s hatası (%s): %s", client.name, e.code, detail)
@@ -469,7 +714,7 @@ def run_once(cfg: Config) -> dict[str, int]:
                 log.warning("  %s: eşleşme bulunamadı", client.name)
             if status in ("added", "exists", "not_found") and not cfg.dry_run:
                 state[key] = {"status": status, "title": entry.title, "week": entry.week,
-                              "updated": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+                              "updated": now_iso()}
         stats[status] = stats.get(status, 0) + 1
 
     if not cfg.dry_run:
@@ -551,6 +796,28 @@ def sleep_until(target: datetime) -> None:
         time.sleep(min(remaining, 300))
 
 
+def wait_until(cfg: Config, target: datetime) -> None:
+    """Sleep until `target`, answering Telegram in the meantime."""
+    if not listening(cfg):
+        sleep_until(target)
+        return
+    while True:
+        remaining = (target - datetime.now(target.tzinfo)).total_seconds()
+        if remaining <= 0:
+            return
+        if not safe_poll(cfg, max(1, min(int(remaining), POLL_SECONDS))):
+            time.sleep(min(remaining, 30))
+
+
+def safe_poll(cfg: Config, timeout: int) -> bool:
+    try:
+        poll_telegram(cfg, timeout)
+        return True
+    except Exception as e:  # network blips must not kill the daemon
+        log.warning("Telegram'a ulaşılamadı: %s", e)
+        return False
+
+
 def safe_run(cfg: Config) -> bool:
     try:
         run_once(cfg)
@@ -578,15 +845,17 @@ def main() -> int:
         while True:
             next_run = schedule.next_after(datetime.now(tz))
             log.info("Sonraki çalışma: %s", next_run.strftime("%Y-%m-%d %H:%M %Z"))
-            sleep_until(next_run)
+            wait_until(cfg, next_run)
             safe_run(cfg)
 
     if cfg.interval_hours > 0:
         while True:
             safe_run(cfg)
             log.info("%.1f saat sonra tekrar çalışacak", cfg.interval_hours)
-            time.sleep(cfg.interval_hours * 3600)
+            wait_until(cfg, datetime.now(timezone.utc) + timedelta(hours=cfg.interval_hours))
 
+    if listening(cfg):
+        safe_poll(cfg, 0)  # one-shot: pick up answers given since the last run
     return 0 if safe_run(cfg) else 1
 
 

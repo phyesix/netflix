@@ -188,6 +188,8 @@ class FakeArr(BaseHTTPRequestHandler):
             return self._send([], 404)
         if path in ("series/lookup", "movie/lookup"):
             term = parse_qs(url.query)["term"][0]
+            if term.startswith(("tvdb:", "tmdb:")):
+                term = "Looked Up By Id"
             item = {"title": term, "year": 2026, "tvdbId": 1, "tmdbId": 2}
             if term in self.library:
                 item["id"] = 99
@@ -219,7 +221,8 @@ class SyncTests(unittest.TestCase):
             timezone="Europe/Istanbul", run_on_start=True,
             sonarr=top10arr.ArrConfig(base, "key", None, None, ["netflix-tr"], True, monitor="all"),
             radarr=top10arr.ArrConfig(base, "key", "HD-1080p", "/media", [], False,
-                                      minimum_availability="released"))
+                                      minimum_availability="released"),
+            require_approval=False)
 
     def tearDown(self):
         self.server.shutdown()
@@ -250,6 +253,120 @@ class SyncTests(unittest.TestCase):
         stats = top10arr.run_once(self.cfg)
         self.assertEqual(stats, {"dry_run": 1, "excluded": 1, "exists": 1})
         self.assertFalse(os.path.exists(self.cfg.state_file))
+
+
+class FakeTelegram(BaseHTTPRequestHandler):
+    calls = []
+    updates = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        method = self.path.rsplit("/", 1)[1]
+        FakeTelegram.calls.append((method, body))
+        if method == "getUpdates":
+            result, FakeTelegram.updates = FakeTelegram.updates, []
+        elif method == "sendMessage":
+            result = {"message_id": 100 + len(FakeTelegram.calls)}
+        else:
+            result = True
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"ok": True, "result": result}).encode())
+
+
+class ApprovalTests(SyncTests):
+    def setUp(self):
+        super().setUp()
+        FakeTelegram.calls, FakeTelegram.updates = [], []
+        self.tg = HTTPServer(("127.0.0.1", 0), FakeTelegram)
+        threading.Thread(target=self.tg.serve_forever, daemon=True).start()
+        self.cfg.require_approval = True
+        self.cfg.telegram_token = "t"
+        self.cfg.telegram_chat_id = "42"
+        self.cfg.telegram_api_url = f"http://127.0.0.1:{self.tg.server_port}"
+
+    def tearDown(self):
+        self.tg.shutdown()
+        self.tg.server_close()
+        super().tearDown()
+
+    # inherited tests describe the no-approval flow
+    test_sync_and_state = None
+    test_dry_run_and_exclude = None
+
+    def adds(self):
+        return [p for p, _ in FakeArr.posted if p in ("/api/v3/series", "/api/v3/movie")]
+
+    def pending(self):
+        state = top10arr.load_state(self.cfg.state_file)
+        return {r["title"]: r for k, r in state.items()
+                if k != top10arr.OFFSET_KEY and r["status"] == "pending"}
+
+    def click(self, record, action, chat=42, update_id=1):
+        FakeTelegram.updates = [{"update_id": update_id, "callback_query": {
+            "id": "c", "data": f"{action}:{record['token']}",
+            "message": {"chat": {"id": chat}, "message_id": record["message_id"]}}}]
+        top10arr.poll_telegram(self.cfg, 0)
+
+    def say(self, text, reply_to=None, update_id=1):
+        message = {"chat": {"id": 42}, "text": text}
+        if reply_to:
+            message["reply_to_message"] = {"message_id": reply_to}
+        FakeTelegram.updates = [{"update_id": update_id, "message": message}]
+        top10arr.poll_telegram(self.cfg, 0)
+
+    def test_asks_once_and_adds_nothing(self):
+        self.assertEqual(top10arr.run_once(self.cfg), {"asked": 2, "exists": 1})
+        self.assertEqual(top10arr.run_once(self.cfg), {"waiting": 2, "already_handled": 1})
+        self.assertEqual(self.adds(), [])
+        self.assertEqual(len([m for m, _ in FakeTelegram.calls if m == "sendMessage"]), 2)
+
+    def test_buttons(self):
+        top10arr.run_once(self.cfg)
+        records = self.pending()
+        self.click(records["New Movie"], "y")
+        self.assertEqual(self.adds(), ["/api/v3/movie"])
+        self.click(records["Kızıl Goncalar"], "n", update_id=2)
+        self.assertEqual(self.adds(), ["/api/v3/movie"])
+        self.assertEqual(self.pending(), {})
+        self.assertEqual(top10arr.run_once(self.cfg), {"already_handled": 3})
+        state = top10arr.load_state(self.cfg.state_file)
+        self.assertEqual(state[top10arr.OFFSET_KEY], 3)
+
+    def test_other_chat_ignored(self):
+        top10arr.run_once(self.cfg)
+        self.click(self.pending()["New Movie"], "y", chat=7)
+        self.assertEqual(self.adds(), [])
+        self.assertEqual(len(self.pending()), 2)
+
+    def test_text_answers(self):
+        top10arr.run_once(self.cfg)
+        self.say("ok")  # two questions waiting: ambiguous
+        self.assertEqual(self.adds(), [])
+        self.say("Ok", reply_to=self.pending()["Kızıl Goncalar"]["message_id"], update_id=2)
+        self.assertEqual(self.adds(), ["/api/v3/series"])
+        self.say("hayır", update_id=3)  # only one left
+        self.assertEqual(self.pending(), {})
+        self.assertEqual(self.adds(), ["/api/v3/series"])
+
+    def test_failed_add_is_retried(self):
+        top10arr.run_once(self.cfg)
+        record = self.pending()["New Movie"]
+        url = self.cfg.radarr.url
+        self.cfg.radarr.url = "http://127.0.0.1:1"
+        self.click(record, "y")
+        self.assertEqual(self.adds(), [])
+        self.cfg.radarr.url = url
+        self.assertEqual(top10arr.run_once(self.cfg)["added"], 1)
+        self.assertEqual(self.adds(), ["/api/v3/movie"])
+
+    def test_without_telegram_adds_nothing(self):
+        self.cfg.telegram_token = None
+        self.assertEqual(top10arr.run_once(self.cfg), {"not_asked": 2, "exists": 1})
+        self.assertEqual(self.adds(), [])
 
 
 if __name__ == "__main__":
